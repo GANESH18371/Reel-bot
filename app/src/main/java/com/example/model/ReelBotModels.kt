@@ -190,9 +190,18 @@ data class MoodPerformanceStat(
     val avgLikes: Int
 )
 
+data class ModelAttemptLog(
+    val modelName: String,
+    val succeeded: Boolean,
+    val statusCodeOrType: String,
+    val durationMs: Long,
+    val errorMessage: String = ""
+)
+
 data class ConnectionTestResult(
     val isTesting: Boolean = false,
     val success: Boolean? = null,
     val message: String = "",
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val attemptLogs: List<ModelAttemptLog> = emptyList()
 )

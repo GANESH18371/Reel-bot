@@ -11,6 +11,7 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.GeminiMultiAttemptException
 import com.example.ai.GeminiShayariService
 import com.example.ai.ResolvedModelSelection
 import com.example.data.ReelBotStorage
@@ -19,6 +20,7 @@ import com.example.media.VoiceService
 import com.example.model.ConnectionTestResult
 import com.example.model.DailyReelRecord
 import com.example.model.IgReelInsight
+import com.example.model.ModelAttemptLog
 import com.example.model.MoodPerformanceStat
 import com.example.model.PublishStage
 import com.example.model.ScheduledJobState
@@ -29,6 +31,7 @@ import com.example.model.VoiceSegment
 import com.example.network.CloudflareWorkerService
 import com.example.network.PublishAndInsightsService
 import com.example.util.IstClockUtils
+import com.example.util.NetworkUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,7 +54,9 @@ private const val TAG = "ReelBotViewModel"
 class ReelBotViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = ReelBotStorage(application)
-    private val geminiService = GeminiShayariService()
+    private val geminiService = GeminiShayariService(
+        isOnlineCheck = { NetworkUtils.isOnline(application) }
+    )
     private val voiceService = VoiceService(application)
     private val videoRenderer = ReelVideoRenderer(application, voiceService)
     private val publishService = PublishAndInsightsService()
@@ -91,11 +96,17 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
     private val _scriptError = MutableStateFlow<String?>(null)
     val scriptError: StateFlow<String?> = _scriptError.asStateFlow()
 
+    private val _scriptAttemptLogs = MutableStateFlow<List<ModelAttemptLog>>(emptyList())
+    val scriptAttemptLogs: StateFlow<List<ModelAttemptLog>> = _scriptAttemptLogs.asStateFlow()
+
     private val _isCoaching = MutableStateFlow(false)
     val isCoaching: StateFlow<Boolean> = _isCoaching.asStateFlow()
 
     private val _coachError = MutableStateFlow<String?>(null)
     val coachError: StateFlow<String?> = _coachError.asStateFlow()
+
+    private val _coachAttemptLogs = MutableStateFlow<List<ModelAttemptLog>>(emptyList())
+    val coachAttemptLogs: StateFlow<List<ModelAttemptLog>> = _coachAttemptLogs.asStateFlow()
 
     // Studio Voice + Render states
     private val _isSynthesizingVoice = MutableStateFlow(false)
@@ -223,6 +234,7 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _isGeneratingScript.value = true
             _scriptError.value = null
+            _scriptAttemptLogs.value = emptyList()
             try {
                 val mood = storage.nextMoodForToday(date)
                 val script = geminiService.generateDailyScript(
@@ -246,6 +258,9 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: Exception) {
                 Log.e(TAG, "Script generation failed", e)
                 _scriptError.value = e.localizedMessage ?: "Failed to generate script."
+                if (e is GeminiMultiAttemptException) {
+                    _scriptAttemptLogs.value = e.attemptLogs
+                }
             } finally {
                 _isGeneratingScript.value = false
             }
@@ -257,6 +272,7 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _isCoaching.value = true
             _coachError.value = null
+            _coachAttemptLogs.value = emptyList()
             try {
                 val review = geminiService.evaluateViralCoach(
                     script = rec.script,
@@ -270,6 +286,9 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: Exception) {
                 Log.e(TAG, "Viral coach failed", e)
                 _coachError.value = e.localizedMessage ?: "Viral Coach failed."
+                if (e is GeminiMultiAttemptException) {
+                    _coachAttemptLogs.value = e.attemptLogs
+                }
             } finally {
                 _isCoaching.value = false
             }
@@ -714,22 +733,45 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun testGeminiConnection() = runTest(_geminiTest) {
-        geminiService.testConnection(
-            settings = settings.value,
-            forceRedetect = false,
-            onModelResolved = ::persistResolvedGeminiModel
-        )
-    }
+    fun testGeminiConnection() = runGeminiDiagnostic(forceRedetect = false)
 
-    fun redetectGeminiModel() = runTest(_geminiTest) {
-        val msg = geminiService.testConnection(
-            settings = settings.value,
-            forceRedetect = true,
-            onModelResolved = ::persistResolvedGeminiModel
-        )
-        emitToast(msg)
-        msg
+    fun redetectGeminiModel() = runGeminiDiagnostic(forceRedetect = true)
+
+    private fun runGeminiDiagnostic(forceRedetect: Boolean) {
+        viewModelScope.launch {
+            _geminiTest.value = ConnectionTestResult(isTesting = true)
+            val start = System.currentTimeMillis()
+            try {
+                val outcome = geminiService.testConnection(
+                    settings = settings.value,
+                    forceRedetect = forceRedetect,
+                    onModelResolved = ::persistResolvedGeminiModel
+                )
+                val elapsed = System.currentTimeMillis() - start
+                _geminiTest.value = ConnectionTestResult(
+                    isTesting = false,
+                    success = true,
+                    message = outcome.message,
+                    latencyMs = elapsed,
+                    attemptLogs = outcome.attemptLogs
+                )
+                if (forceRedetect) {
+                    emitToast(outcome.message)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - start
+                val logs = (e as? GeminiMultiAttemptException)?.attemptLogs.orEmpty()
+                _geminiTest.value = ConnectionTestResult(
+                    isTesting = false,
+                    success = false,
+                    message = e.localizedMessage ?: "Connection failed",
+                    latencyMs = elapsed,
+                    attemptLogs = logs
+                )
+            }
+        }
     }
 
     fun testElevenLabsConnection() = runTest(_elevenLabsTest) {

@@ -121,8 +121,10 @@ private fun ReelBotApp(
 
     val isGeneratingScript by viewModel.isGeneratingScript.collectAsStateWithLifecycle()
     val scriptError by viewModel.scriptError.collectAsStateWithLifecycle()
+    val scriptAttemptLogs by viewModel.scriptAttemptLogs.collectAsStateWithLifecycle()
     val isCoaching by viewModel.isCoaching.collectAsStateWithLifecycle()
     val coachError by viewModel.coachError.collectAsStateWithLifecycle()
+    val coachAttemptLogs by viewModel.coachAttemptLogs.collectAsStateWithLifecycle()
 
     val isSynthesizingVoice by viewModel.isSynthesizingVoice.collectAsStateWithLifecycle()
     val voiceProgressLabel by viewModel.voiceProgressLabel.collectAsStateWithLifecycle()
@@ -261,8 +263,10 @@ private fun ReelBotApp(
                         strictDailyLock = settings.strictDailyLock,
                         isGeneratingScript = isGeneratingScript,
                         scriptError = scriptError,
+                        scriptAttemptLogs = scriptAttemptLogs,
                         isCoaching = isCoaching,
                         coachError = coachError,
+                        coachAttemptLogs = coachAttemptLogs,
                         onCreateTodaysReel = { viewModel.generateTodaysReelScript() },
                         onOpenStudio = { navigateToTab(ReelBotTab.STUDIO.route) },
                         onRunViralCoach = { viewModel.runViralCoach() },

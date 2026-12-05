@@ -8,11 +8,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
 
 class GeminiModelSelectorTest {
 
     @Test
-    fun filtersExclusionsAndRanksByVersionStableAndPlainFlash() {
+    fun filtersExclusionsAndRanksByVersionStableAndPlainFlashForStoryGeneration() {
         val raw = listOf(
             GeminiModelInfo("models/gemini-2.5-flash-lite", listOf("generateContent")),
             GeminiModelInfo("models/gemini-2.5-flash", listOf("generateContent", "countTokens")),
@@ -48,17 +49,44 @@ class GeminiModelSelectorTest {
     }
 
     @Test
+    fun detectionPrioritizesCheapestCandidatesFirstAndCapsAtFour() {
+        val raw = listOf(
+            GeminiModelInfo("models/gemini-4-flash", listOf("generateContent")),
+            GeminiModelInfo("models/gemini-3.8-flash", listOf("generateContent")),
+            GeminiModelInfo("models/gemini-2.5-flash", listOf("generateContent")),
+            GeminiModelInfo("models/gemini-2.5-flash-lite", listOf("generateContent")),
+            GeminiModelInfo("models/gemini-3.5-flash-lite", listOf("generateContent")),
+            GeminiModelInfo("models/$GEMINI_FALLBACK_MODEL", listOf("generateContent"))
+        )
+
+        val detection = GeminiModelSelector.buildDetectionCandidateList(raw)
+
+        assertEquals(4, detection.size)
+        assertEquals(
+            listOf(
+                GEMINI_FALLBACK_MODEL,
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gemini-4-flash"
+            ),
+            detection
+        )
+    }
+
+    @Test
     fun emptyOrFailingDiscoveryStillProvidesLatestFallback() {
         val ranked = GeminiModelSelector.buildCandidateList(emptyList())
         assertEquals(listOf(GEMINI_FALLBACK_MODEL), ranked)
     }
 
     @Test
-    fun retriesOnHttp404_403_429AndQuotaErrors() {
+    fun retriesOnHttp404_403_429_QuotaAndTimeoutWithNoRetryOnSameModel() {
         assertTrue(GeminiModelSelector.shouldMoveToNextCandidate(GeminiApiHttpException(404, "Not found")))
         assertTrue(GeminiModelSelector.shouldMoveToNextCandidate(GeminiApiHttpException(403, "Permission denied")))
         assertTrue(GeminiModelSelector.shouldMoveToNextCandidate(GeminiApiHttpException(429, "Quota exceeded")))
         assertTrue(GeminiModelSelector.shouldMoveToNextCandidate(GeminiApiHttpException(402, "Billing required")))
+        assertTrue(GeminiModelSelector.shouldMoveToNextCandidate(SocketTimeoutException("timeout")))
+        assertTrue(GeminiModelSelector.isTimeoutError(SocketTimeoutException("Read timed out")))
         assertFalse(GeminiModelSelector.shouldMoveToNextCandidate(GeminiApiHttpException(400, "API key not valid.")))
     }
 }

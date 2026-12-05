@@ -55,10 +55,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.ai.GEMINI_FALLBACK_MODEL
 import com.example.model.ConnectionTestResult
 import com.example.model.UserSettings
 import com.example.model.VoiceMode
 import com.example.ui.components.CinematicCard
+import com.example.ui.components.ModelAttemptLogsExpander
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CrimsonPrimary
@@ -259,7 +261,7 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         val activeModelText = settings.activeGeminiModel.ifBlank {
-                            if (settings.geminiApiKey.isBlank()) "gemini-flash-latest (Firebase AI)" else "Auto-detect on first use"
+                            if (settings.geminiApiKey.isBlank()) "$GEMINI_FALLBACK_MODEL (Firebase AI)" else "Auto-detect on first use"
                         }
                         Text(
                             text = "Active model: $activeModelText",
@@ -568,6 +570,14 @@ private fun ServiceKeysCard(
                     }
                 }
             }
+        }
+        if (testResult.attemptLogs.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            ModelAttemptLogsExpander(
+                attemptLogs = testResult.attemptLogs,
+                defaultExpanded = false,
+                testTagPrefix = "${testTag}_attempts"
+            )
         }
     }
 }

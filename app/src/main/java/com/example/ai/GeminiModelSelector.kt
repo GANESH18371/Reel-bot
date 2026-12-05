@@ -1,13 +1,20 @@
 package com.example.ai
 
+import com.example.model.ModelAttemptLog
+import kotlinx.coroutines.TimeoutCancellationException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 
 const val GEMINI_FALLBACK_MODEL = "gemini-flash-latest"
 const val MODEL_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+const val MAX_CANDIDATE_ATTEMPTS = 4
+const val MODELS_LIST_TIMEOUT_SEC = 20L
+const val GENERATE_CONTENT_TIMEOUT_SEC = 60L
 
 data class GeminiModelInfo(
     val name: String,
@@ -16,6 +23,7 @@ data class GeminiModelInfo(
 
 data class ResolvedModelSelection(
     val workingModel: String,
+    val bestGenerationModel: String,
     val candidateList: List<String>,
     val fetchedAtMs: Long,
     val keyFingerprint: String
@@ -25,6 +33,12 @@ class GeminiApiHttpException(
     val statusCode: Int,
     val apiMessage: String
 ) : IllegalStateException("Gemini API HTTP $statusCode: $apiMessage")
+
+class GeminiMultiAttemptException(
+    message: String,
+    val attemptLogs: List<ModelAttemptLog>,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 object GeminiModelSelector {
 
@@ -67,8 +81,11 @@ object GeminiModelSelector {
         return major to minor
     }
 
-    fun buildCandidateList(models: List<GeminiModelInfo>): List<String> {
-        val filtered = models.asSequence()
+    private fun isLiteModel(name: String): Boolean =
+        name.contains("flash-lite", ignoreCase = true) || name.contains("-lite", ignoreCase = true)
+
+    private fun filterEligibleFlashModels(models: List<GeminiModelInfo>): List<String> {
+        return models.asSequence()
             .filter { model ->
                 model.supportedGenerationMethods.any { it.equals("generateContent", ignoreCase = true) }
             }
@@ -81,20 +98,44 @@ object GeminiModelSelector {
             }
             .distinct()
             .toList()
+    }
 
+    /**
+     * Ranks models for real story generation: highest version first, stable before preview,
+     * plain "flash" before "flash-lite", with "gemini-flash-latest" as last fallback.
+     */
+    fun buildCandidateList(models: List<GeminiModelInfo>): List<String> {
+        val filtered = filterEligibleFlashModels(models)
         val ranked = filtered.sortedWith(
             compareByDescending<String> { parseVersion(it).first }
                 .thenByDescending { parseVersion(it).second }
                 .thenBy { it.contains("preview", ignoreCase = true) }
-                .thenBy {
-                    it.contains("flash-lite", ignoreCase = true) ||
-                        it.contains("-lite", ignoreCase = true)
-                }
+                .thenBy { isLiteModel(it) }
                 .thenBy { it.length }
                 .thenBy { it }
         )
-
         return ranked + GEMINI_FALLBACK_MODEL
+    }
+
+    /**
+     * Ranks models for Test Connection / Re-detect (cheapest first, max 4 candidates):
+     * 1. "gemini-flash-latest"
+     * 2. "flash-lite" models (newest version first, stable before preview)
+     * 3. Newest plain "flash" models (newest version first, stable before preview)
+     */
+    fun buildDetectionCandidateList(models: List<GeminiModelInfo>): List<String> {
+        val filtered = filterEligibleFlashModels(models)
+        val liteFirstComparator = compareBy<String> { !isLiteModel(it) }
+            .thenByDescending { parseVersion(it).first }
+            .thenByDescending { parseVersion(it).second }
+            .thenBy { it.contains("preview", ignoreCase = true) }
+            .thenBy { it.length }
+            .thenBy { it }
+
+        val rankedRemainder = filtered.sortedWith(liteFirstComparator)
+        return (listOf(GEMINI_FALLBACK_MODEL) + rankedRemainder)
+            .distinct()
+            .take(MAX_CANDIDATE_ATTEMPTS)
     }
 
     fun buildTtsCandidateList(models: List<GeminiModelInfo>): List<String> {
@@ -119,7 +160,7 @@ object GeminiModelSelector {
                 .thenBy { it }
         )
 
-        return ranked + GEMINI_FALLBACK_MODEL
+        return (ranked + GEMINI_FALLBACK_MODEL).take(MAX_CANDIDATE_ATTEMPTS)
     }
 
     fun fetchModels(httpClient: OkHttpClient, apiKey: String): List<GeminiModelInfo> {
@@ -186,12 +227,44 @@ object GeminiModelSelector {
         return parsed?.takeIf { it.isNotBlank() } ?: rawBody.trim().ifBlank { "Unknown API error" }.take(240)
     }
 
+    fun isTimeoutError(error: Throwable?): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is SocketTimeoutException ||
+                cur is InterruptedIOException ||
+                cur is TimeoutCancellationException
+            ) {
+                return true
+            }
+            if (cur is GeminiApiHttpException && cur.statusCode in listOf(408, 504)) {
+                return true
+            }
+            val msg = cur.message.orEmpty().lowercase()
+            if ("timeout" in msg || "timed out" in msg) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    fun classifyAttemptStatus(error: Throwable): Pair<String, String> {
+        if (isTimeoutError(error)) {
+            return "Timeout" to (error.localizedMessage ?: "Request timed out")
+        }
+        if (error is GeminiApiHttpException) {
+            return "HTTP ${error.statusCode}" to error.apiMessage
+        }
+        val msg = error.localizedMessage ?: error.javaClass.simpleName
+        return "Error" to msg
+    }
+
     fun shouldMoveToNextCandidate(error: Throwable): Boolean {
+        if (isTimeoutError(error)) return true
         if (error is GeminiApiHttpException) {
             if (error.statusCode in listOf(403, 404, 429, 500, 503, 504)) return true
             val msg = error.apiMessage.lowercase()
             if (isQuotaOrBillingOrModelMessage(msg)) return true
-            // Some models reject responseSchema or specific config fields with 400
             if (error.statusCode == 400 && !msg.contains("api key") && !msg.contains("api_key_invalid")) {
                 return true
             }

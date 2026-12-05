@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.util.Log
 import com.example.model.DailyReelRecord
+import com.example.model.ModelAttemptLog
 import com.example.model.ReelScript
 import com.example.model.ShayariMood
 import com.example.model.UserSettings
@@ -24,14 +25,37 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "GeminiShayariService"
-private const val FIREBASE_TIMEOUT_MS = 35_000L
+const val OFFLINE_ERROR_MESSAGE = "Internet nahi hai"
+
+data class GeminiTestOutcome(
+    val message: String,
+    val attemptLogs: List<ModelAttemptLog>
+)
+
+private enum class ProbeThinkingMode {
+    BUDGET_ZERO,
+    LEVEL_LOW,
+    NONE
+}
 
 class GeminiShayariService(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .build()
+    private val isOnlineCheck: () -> Boolean = { true },
+    baseClient: OkHttpClient = OkHttpClient()
 ) {
+    private val modelsHttpClient: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(MODELS_LIST_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .readTimeout(MODELS_LIST_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .writeTimeout(MODELS_LIST_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .callTimeout(MODELS_LIST_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .build()
+
+    private val generateHttpClient: OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(MODELS_LIST_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .readTimeout(GENERATE_CONTENT_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .writeTimeout(30L, TimeUnit.SECONDS)
+        .callTimeout(GENERATE_CONTENT_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .build()
+
     private val coupletSchema = Schema.obj(
         properties = mapOf(
             "line1" to Schema.string(description = "First spoken line of this Hinglish couplet (6-13 words, natural pauses with '...' or commas)"),
@@ -93,6 +117,12 @@ class GeminiShayariService(
         maxOutputTokens = 4096
     }
 
+    private fun requireOnline() {
+        if (!isOnlineCheck()) {
+            throw IllegalStateException(OFFLINE_ERROR_MESSAGE)
+        }
+    }
+
     suspend fun generateDailyScript(
         istDate: String,
         mood: ShayariMood,
@@ -100,6 +130,8 @@ class GeminiShayariService(
         settings: UserSettings,
         onModelResolved: (ResolvedModelSelection) -> Unit
     ): ReelScript {
+        requireOnline()
+
         val recentBlock = previousHistory.take(15).joinToString("\n") { rec ->
             "- [${rec.istDate} | ${rec.script.mood.title}] Hook: ${rec.script.hook.replace("\n", " / ")}"
         }
@@ -134,9 +166,8 @@ class GeminiShayariService(
         }
 
         val rawText = if (settings.geminiApiKey.isNotBlank()) {
-            executeDirectWithAutoModel(
+            executeForStoryGeneration(
                 settings = settings,
-                forceRedetect = false,
                 onModelResolved = onModelResolved
             ) { modelName ->
                 callDirectGenerateContent(
@@ -146,14 +177,14 @@ class GeminiShayariService(
                     schemaJson = scriptRestSchemaJson(),
                     temperature = 0.92
                 )
-            }.first
+            }
         } else {
             val firebaseModelName = settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
             val model = Firebase.ai.generativeModel(
                 modelName = firebaseModelName,
                 generationConfig = scriptGenerationConfig()
             )
-            withTimeout(FIREBASE_TIMEOUT_MS) {
+            withTimeout(GENERATE_CONTENT_TIMEOUT_SEC * 1000L) {
                 val sb = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     sb.append(chunk.text.orEmpty())
@@ -238,6 +269,8 @@ class GeminiShayariService(
         settings: UserSettings,
         onModelResolved: (ResolvedModelSelection) -> Unit
     ): ViralCoachReview {
+        requireOnline()
+
         val prompt = buildString {
             appendLine("You are an Instagram Reels retention strategist for raw Hinglish spoken-word shayari.")
             appendLine("Score Block 1 (the opening 2-line personal hook) out of 10 and suggest sharper improvements.")
@@ -256,9 +289,8 @@ class GeminiShayariService(
         }
 
         val rawText = if (settings.geminiApiKey.isNotBlank()) {
-            executeDirectWithAutoModel(
+            executeForStoryGeneration(
                 settings = settings,
-                forceRedetect = false,
                 onModelResolved = onModelResolved
             ) { modelName ->
                 callDirectGenerateContent(
@@ -268,14 +300,14 @@ class GeminiShayariService(
                     schemaJson = coachRestSchemaJson(),
                     temperature = 0.85
                 )
-            }.first
+            }
         } else {
             val firebaseModelName = settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
             val model = Firebase.ai.generativeModel(
                 modelName = firebaseModelName,
                 generationConfig = coachGenerationConfig()
             )
-            withTimeout(FIREBASE_TIMEOUT_MS) {
+            withTimeout(GENERATE_CONTENT_TIMEOUT_SEC * 1000L) {
                 val sb = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     sb.append(chunk.text.orEmpty())
@@ -316,121 +348,187 @@ class GeminiShayariService(
         )
     }
 
+    /**
+     * Tests connectivity or re-detects working models using the cheapest candidates first:
+     * gemini-flash-latest -> flash-lite -> newest flash (at most 4 candidates),
+     * sending a tiny "Reply with OK" request (maxOutputTokens 20, minimum thinking).
+     */
     suspend fun testConnection(
         settings: UserSettings,
         forceRedetect: Boolean = false,
         onModelResolved: (ResolvedModelSelection) -> Unit
-    ): String {
-        return if (settings.geminiApiKey.isNotBlank()) {
-            val (_, winningModel) = executeDirectWithAutoModel(
+    ): GeminiTestOutcome {
+        requireOnline()
+
+        if (settings.geminiApiKey.isNotBlank()) {
+            return executeDetectionProbe(
                 settings = settings,
                 forceRedetect = forceRedetect,
                 onModelResolved = onModelResolved
-            ) { modelName ->
-                callDirectGenerateContent(
-                    apiKey = settings.geminiApiKey,
-                    modelName = modelName,
-                    prompt = "Reply with OK",
-                    schemaJson = null,
-                    temperature = 0.0
-                )
-            }
-            if (forceRedetect) {
-                "Re-detected & verified working model: $winningModel"
-            } else {
-                "Connected via your Gemini API key ($winningModel)"
-            }
+            )
         } else {
             val firebaseModelName = settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
-            val pingModel = Firebase.ai.generativeModel(modelName = firebaseModelName)
-            val reply = withTimeout(FIREBASE_TIMEOUT_MS) {
-                pingModel.generateContent("Reply with OK").text.orEmpty()
-            }
-            if (reply.isBlank()) throw IllegalStateException("Firebase AI Logic returned empty text.")
-            onModelResolved(
-                ResolvedModelSelection(
-                    workingModel = firebaseModelName,
-                    candidateList = listOf(firebaseModelName),
-                    fetchedAtMs = System.currentTimeMillis(),
-                    keyFingerprint = ""
+            val start = System.currentTimeMillis()
+            val logs = mutableListOf<ModelAttemptLog>()
+            try {
+                val pingModel = Firebase.ai.generativeModel(
+                    modelName = firebaseModelName,
+                    generationConfig = generationConfig {
+                        maxOutputTokens = 20
+                        temperature = 0.0f
+                    }
                 )
-            )
-            "Connected via Firebase AI Logic ($firebaseModelName)"
+                val reply = withTimeout(GENERATE_CONTENT_TIMEOUT_SEC * 1000L) {
+                    pingModel.generateContent("Reply with OK").text.orEmpty()
+                }
+                val elapsed = System.currentTimeMillis() - start
+                if (reply.isBlank()) throw IllegalStateException("Firebase AI Logic returned empty text.")
+                logs.add(
+                    ModelAttemptLog(
+                        modelName = firebaseModelName,
+                        succeeded = true,
+                        statusCodeOrType = "200 OK",
+                        durationMs = elapsed
+                    )
+                )
+                onModelResolved(
+                    ResolvedModelSelection(
+                        workingModel = firebaseModelName,
+                        bestGenerationModel = firebaseModelName,
+                        candidateList = listOf(firebaseModelName),
+                        fetchedAtMs = System.currentTimeMillis(),
+                        keyFingerprint = ""
+                    )
+                )
+                return GeminiTestOutcome(
+                    message = "Connected via Firebase AI Logic ($firebaseModelName)",
+                    attemptLogs = logs
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - start
+                val (statusType, detail) = GeminiModelSelector.classifyAttemptStatus(e)
+                logs.add(
+                    ModelAttemptLog(
+                        modelName = firebaseModelName,
+                        succeeded = false,
+                        statusCodeOrType = statusType,
+                        durationMs = elapsed,
+                        errorMessage = detail
+                    )
+                )
+                throw GeminiMultiAttemptException(
+                    message = "Firebase AI failed ($statusType): $detail",
+                    attemptLogs = logs,
+                    cause = e
+                )
+            }
         }
     }
 
-    private suspend fun <T> executeDirectWithAutoModel(
+    private suspend fun executeDetectionProbe(
         settings: UserSettings,
         forceRedetect: Boolean,
-        onModelResolved: (ResolvedModelSelection) -> Unit,
-        requestBlock: (modelName: String) -> T
-    ): Pair<T, String> = withContext(Dispatchers.IO) {
+        onModelResolved: (ResolvedModelSelection) -> Unit
+    ): GeminiTestOutcome = withContext(Dispatchers.IO) {
         val apiKey = settings.geminiApiKey.trim()
         val keyFp = GeminiModelSelector.fingerprintKey(apiKey)
         val now = System.currentTimeMillis()
         val isCacheFresh = !forceRedetect &&
-            settings.activeGeminiModel.isNotBlank() &&
             settings.geminiCandidateModels.isNotEmpty() &&
             settings.geminiKeyFingerprint == keyFp &&
             settings.geminiModelLastCheckedMs > 0L &&
             (now - settings.geminiModelLastCheckedMs) < MODEL_CACHE_TTL_MS
 
-        var failedSavedModel: String? = null
+        val attemptLogs = mutableListOf<ModelAttemptLog>()
         var lastError: Throwable? = null
+        var fetchedAt = settings.geminiModelLastCheckedMs
+
+        var generationRanked = settings.geminiCandidateModels
+        var detectionCandidates: List<String>
 
         if (isCacheFresh) {
-            val savedModel = settings.activeGeminiModel
-            try {
-                val result = requestBlock(savedModel)
-                return@withContext result to savedModel
+            // Re-order cached candidates cheapest-first for Test Connection
+            val cachedModels = settings.geminiCandidateModels.map {
+                GeminiModelInfo(name = it, supportedGenerationMethods = listOf("generateContent"))
+            }
+            detectionCandidates = GeminiModelSelector.buildDetectionCandidateList(cachedModels)
+        } else {
+            val discoveryStart = System.currentTimeMillis()
+            val discovered = try {
+                val rawModels = GeminiModelSelector.fetchModels(modelsHttpClient, apiKey)
+                fetchedAt = now
+                generationRanked = GeminiModelSelector.buildCandidateList(rawModels)
+                GeminiModelSelector.buildDetectionCandidateList(rawModels)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Cached Gemini model '$savedModel' failed; re-detecting models from /v1beta/models", e)
-                failedSavedModel = savedModel
+                val elapsed = System.currentTimeMillis() - discoveryStart
+                val (statusType, detail) = GeminiModelSelector.classifyAttemptStatus(e)
+                attemptLogs.add(
+                    ModelAttemptLog(
+                        modelName = "GET /v1beta/models",
+                        succeeded = false,
+                        statusCodeOrType = statusType,
+                        durationMs = elapsed,
+                        errorMessage = detail
+                    )
+                )
                 lastError = e
+                fetchedAt = 0L
+                generationRanked = listOf(GEMINI_FALLBACK_MODEL)
+                listOf(GEMINI_FALLBACK_MODEL)
             }
+            detectionCandidates = discovered
         }
 
-        // First use, > 24 hours elapsed, Re-detect requested, or previous model call failed:
-        // Query GET https://generativelanguage.googleapis.com/v1beta/models (following nextPageToken)
-        var fetchedAt = now
-        val candidates = try {
-            val rawModels = GeminiModelSelector.fetchModels(httpClient, apiKey)
-            GeminiModelSelector.buildCandidateList(rawModels)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "GET /v1beta/models failed; trying final fallback $GEMINI_FALLBACK_MODEL", e)
-            lastError = e
-            fetchedAt = 0L
-            listOf(GEMINI_FALLBACK_MODEL)
-        }
+        val bestCandidate = generationRanked.firstOrNull() ?: GEMINI_FALLBACK_MODEL
 
-        val orderedToTry = if (failedSavedModel != null) {
-            candidates.filterNot { it.equals(failedSavedModel, ignoreCase = true) }
-                .ifEmpty { listOf(GEMINI_FALLBACK_MODEL) }
-        } else {
-            candidates
-        }
-
-        for (candidate in orderedToTry) {
+        for (candidate in detectionCandidates.take(MAX_CANDIDATE_ATTEMPTS)) {
+            val attemptStart = System.currentTimeMillis()
             try {
-                val result = requestBlock(candidate)
+                callTinyProbeGenerateContent(apiKey = apiKey, modelName = candidate)
+                val elapsed = System.currentTimeMillis() - attemptStart
+                attemptLogs.add(
+                    ModelAttemptLog(
+                        modelName = candidate,
+                        succeeded = true,
+                        statusCodeOrType = "200 OK",
+                        durationMs = elapsed
+                    )
+                )
                 onModelResolved(
                     ResolvedModelSelection(
                         workingModel = candidate,
-                        candidateList = candidates,
+                        bestGenerationModel = bestCandidate,
+                        candidateList = generationRanked,
                         fetchedAtMs = if (fetchedAt > 0L) fetchedAt else System.currentTimeMillis(),
                         keyFingerprint = keyFp
                     )
                 )
-                return@withContext result to candidate
+                val label = if (forceRedetect) {
+                    "Re-detected & verified working model: $candidate"
+                } else {
+                    "Connected via $candidate"
+                }
+                return@withContext GeminiTestOutcome(message = label, attemptLogs = attemptLogs)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - attemptStart
+                val (statusType, detail) = GeminiModelSelector.classifyAttemptStatus(e)
+                attemptLogs.add(
+                    ModelAttemptLog(
+                        modelName = candidate,
+                        succeeded = false,
+                        statusCodeOrType = statusType,
+                        durationMs = elapsed,
+                        errorMessage = detail
+                    )
+                )
                 lastError = e
-                Log.w(TAG, "Candidate model '$candidate' failed: ${e.message}")
+                Log.w(TAG, "Detection probe failed for '$candidate' ($statusType, ${elapsed}ms): $detail")
                 if (!GeminiModelSelector.shouldMoveToNextCandidate(e)) {
                     break
                 }
@@ -441,7 +539,244 @@ class GeminiShayariService(
             is GeminiApiHttpException -> "${err.statusCode} - ${err.apiMessage}"
             else -> err?.localizedMessage ?: "No Gemini candidates succeeded."
         }
-        throw IllegalStateException("All Gemini models failed. Last API error: $lastApiMessage", lastError)
+        throw GeminiMultiAttemptException(
+            message = "All Gemini models failed. Last API error: $lastApiMessage",
+            attemptLogs = attemptLogs,
+            cause = lastError
+        )
+    }
+
+    /**
+     * For real story generation / Viral Coach: uses the best working model first
+     * (newest stable plain flash -> flash-lite -> gemini-flash-latest), running at most 4 candidates,
+     * treating timeouts as "try next" with no retry on the same model.
+     */
+    private suspend fun executeForStoryGeneration(
+        settings: UserSettings,
+        onModelResolved: (ResolvedModelSelection) -> Unit,
+        requestBlock: (modelName: String) -> String
+    ): String = withContext(Dispatchers.IO) {
+        val apiKey = settings.geminiApiKey.trim()
+        val keyFp = GeminiModelSelector.fingerprintKey(apiKey)
+        val now = System.currentTimeMillis()
+        val isCacheFresh = settings.geminiCandidateModels.isNotEmpty() &&
+            settings.geminiKeyFingerprint == keyFp &&
+            settings.geminiModelLastCheckedMs > 0L &&
+            (now - settings.geminiModelLastCheckedMs) < MODEL_CACHE_TTL_MS
+
+        val attemptLogs = mutableListOf<ModelAttemptLog>()
+        var lastError: Throwable? = null
+        var failedBestModel: String? = null
+
+        if (isCacheFresh) {
+            val bestModel = settings.geminiCandidateModels.firstOrNull()
+                ?: settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
+            val start = System.currentTimeMillis()
+            try {
+                val result = requestBlock(bestModel)
+                if (settings.activeGeminiModel != bestModel) {
+                    onModelResolved(
+                        ResolvedModelSelection(
+                            workingModel = bestModel,
+                            bestGenerationModel = bestModel,
+                            candidateList = settings.geminiCandidateModels,
+                            fetchedAtMs = settings.geminiModelLastCheckedMs,
+                            keyFingerprint = keyFp
+                        )
+                    )
+                }
+                return@withContext result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - start
+                val (statusType, detail) = GeminiModelSelector.classifyAttemptStatus(e)
+                attemptLogs.add(
+                    ModelAttemptLog(
+                        modelName = bestModel,
+                        succeeded = false,
+                        statusCodeOrType = statusType,
+                        durationMs = elapsed,
+                        errorMessage = detail
+                    )
+                )
+                Log.w(TAG, "Best cached model '$bestModel' failed ($statusType); refreshing /v1beta/models", e)
+                failedBestModel = bestModel
+                lastError = e
+                if (!GeminiModelSelector.shouldMoveToNextCandidate(e)) {
+                    throw GeminiMultiAttemptException(
+                        message = "All Gemini models failed. Last API error: $detail",
+                        attemptLogs = attemptLogs,
+                        cause = e
+                    )
+                }
+            }
+        }
+
+        // First use, > 24h elapsed, or cached best model failed -> query GET /v1beta/models
+        var fetchedAt = now
+        val discoveryStart = System.currentTimeMillis()
+        val candidates = try {
+            val rawModels = GeminiModelSelector.fetchModels(modelsHttpClient, apiKey)
+            GeminiModelSelector.buildCandidateList(rawModels)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val elapsed = System.currentTimeMillis() - discoveryStart
+            val (statusType, detail) = GeminiModelSelector.classifyAttemptStatus(e)
+            attemptLogs.add(
+                ModelAttemptLog(
+                    modelName = "GET /v1beta/models",
+                    succeeded = false,
+                    statusCodeOrType = statusType,
+                    durationMs = elapsed,
+                    errorMessage = detail
+                )
+            )
+            lastError = e
+            fetchedAt = 0L
+            listOf(GEMINI_FALLBACK_MODEL)
+        }
+
+        val remainingBudget = (MAX_CANDIDATE_ATTEMPTS - if (failedBestModel != null) 1 else 0).coerceAtLeast(1)
+        val orderedToTry = (if (failedBestModel != null) {
+            candidates.filterNot { it.equals(failedBestModel, ignoreCase = true) }
+                .ifEmpty { listOf(GEMINI_FALLBACK_MODEL) }
+        } else {
+            candidates
+        }).take(remainingBudget)
+
+        for (candidate in orderedToTry) {
+            val start = System.currentTimeMillis()
+            try {
+                val result = requestBlock(candidate)
+                onModelResolved(
+                    ResolvedModelSelection(
+                        workingModel = candidate,
+                        bestGenerationModel = candidate,
+                        candidateList = candidates,
+                        fetchedAtMs = if (fetchedAt > 0L) fetchedAt else System.currentTimeMillis(),
+                        keyFingerprint = keyFp
+                    )
+                )
+                return@withContext result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val elapsed = System.currentTimeMillis() - start
+                val (statusType, detail) = GeminiModelSelector.classifyAttemptStatus(e)
+                attemptLogs.add(
+                    ModelAttemptLog(
+                        modelName = candidate,
+                        succeeded = false,
+                        statusCodeOrType = statusType,
+                        durationMs = elapsed,
+                        errorMessage = detail
+                    )
+                )
+                lastError = e
+                Log.w(TAG, "Generation candidate '$candidate' failed ($statusType, ${elapsed}ms): $detail")
+                if (!GeminiModelSelector.shouldMoveToNextCandidate(e)) {
+                    break
+                }
+            }
+        }
+
+        val lastApiMessage = when (val err = lastError) {
+            is GeminiApiHttpException -> "${err.statusCode} - ${err.apiMessage}"
+            else -> err?.localizedMessage ?: "No Gemini candidates succeeded."
+        }
+        throw GeminiMultiAttemptException(
+            message = "All Gemini models failed. Last API error: $lastApiMessage",
+            attemptLogs = attemptLogs,
+            cause = lastError
+        )
+    }
+
+    /**
+     * Sends a tiny fast probe ("Reply with OK", maxOutputTokens = 20, thinking minimized).
+     * Never retries on timeout or non-thinking errors. Only switches thinkingBudget -> thinkingLevel "low"
+     * if HTTP 400 immediately rejects the thinking field format.
+     */
+    private fun callTinyProbeGenerateContent(
+        apiKey: String,
+        modelName: String
+    ): String {
+        val majorVersion = GeminiModelSelector.parseVersion(modelName).first
+        val initialMode = if (majorVersion >= 3) ProbeThinkingMode.LEVEL_LOW else ProbeThinkingMode.BUDGET_ZERO
+        val modes = when (initialMode) {
+            ProbeThinkingMode.BUDGET_ZERO -> listOf(ProbeThinkingMode.BUDGET_ZERO, ProbeThinkingMode.LEVEL_LOW, ProbeThinkingMode.NONE)
+            ProbeThinkingMode.LEVEL_LOW -> listOf(ProbeThinkingMode.LEVEL_LOW, ProbeThinkingMode.BUDGET_ZERO, ProbeThinkingMode.NONE)
+            ProbeThinkingMode.NONE -> listOf(ProbeThinkingMode.NONE)
+        }
+
+        var lastError: Throwable? = null
+        for (mode in modes) {
+            try {
+                return executeSingleProbeCall(apiKey, modelName, mode)
+            } catch (e: GeminiApiHttpException) {
+                lastError = e
+                val msg = e.apiMessage.lowercase()
+                val isThinkingConfigRejected = e.statusCode == 400 &&
+                    ("thinking" in msg || "thinkingbudget" in msg || "thinking_budget" in msg || "thinkinglevel" in msg)
+                if (!isThinkingConfigRejected) {
+                    throw e
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Probe failed for $modelName")
+    }
+
+    private fun executeSingleProbeCall(
+        apiKey: String,
+        modelName: String,
+        thinkingMode: ProbeThinkingMode
+    ): String {
+        val genConfig = JSONObject().apply {
+            put("maxOutputTokens", 20)
+            put("temperature", 0.0)
+            when (thinkingMode) {
+                ProbeThinkingMode.BUDGET_ZERO -> put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                ProbeThinkingMode.LEVEL_LOW -> put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+                ProbeThinkingMode.NONE -> Unit
+            }
+        }
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK")))
+            ))
+            put("generationConfig", genConfig)
+        }
+        val cleanModel = GeminiModelSelector.normalizeModelName(modelName)
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey.trim())
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        generateHttpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val apiMsg = GeminiModelSelector.extractErrorMessage(raw)
+                throw GeminiApiHttpException(resp.code, apiMsg)
+            }
+            val root = JSONObject(raw)
+            val candidates = root.optJSONArray("candidates")
+                ?: throw IllegalStateException("No candidates in Gemini response")
+            if (candidates.length() == 0) {
+                throw IllegalStateException("Empty candidates array in Gemini response")
+            }
+            val text = candidates.getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+                .getJSONObject(0)
+                .getString("text")
+            if (text.isBlank()) {
+                throw IllegalStateException("Gemini returned empty response.")
+            }
+            return text
+        }
     }
 
     private fun callDirectGenerateContent(
@@ -471,7 +806,7 @@ class GeminiShayariService(
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        generateHttpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val apiMsg = GeminiModelSelector.extractErrorMessage(raw)

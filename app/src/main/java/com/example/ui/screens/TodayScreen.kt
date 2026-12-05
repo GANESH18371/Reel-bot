@@ -57,10 +57,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.DailyReelRecord
+import com.example.model.ModelAttemptLog
 import com.example.model.ShayariMood
 import com.example.model.ViralCoachReview
 import com.example.ui.components.CinematicCard
 import com.example.ui.components.ErrorBanner
+import com.example.ui.components.ModelAttemptLogsExpander
 import com.example.ui.components.MoodBadge
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.ShimmerSkeletonCard
@@ -92,8 +94,10 @@ fun TodayScreen(
     strictDailyLock: Boolean,
     isGeneratingScript: Boolean,
     scriptError: String?,
+    scriptAttemptLogs: List<ModelAttemptLog> = emptyList(),
     isCoaching: Boolean,
     coachError: String?,
+    coachAttemptLogs: List<ModelAttemptLog> = emptyList(),
     onCreateTodaysReel: () -> Unit,
     onOpenStudio: () -> Unit,
     onRunViralCoach: () -> Unit,
@@ -301,11 +305,18 @@ fun TodayScreen(
         // Script Error Banner
         if (!scriptError.isNullOrBlank()) {
             item {
-                ErrorBanner(
-                    message = scriptError,
-                    onRetry = onCreateTodaysReel,
-                    testTag = "retry_script_button"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ErrorBanner(
+                        message = scriptError,
+                        onRetry = onCreateTodaysReel,
+                        testTag = "retry_script_button"
+                    )
+                    ModelAttemptLogsExpander(
+                        attemptLogs = scriptAttemptLogs,
+                        defaultExpanded = false,
+                        testTagPrefix = "script_attempts"
+                    )
+                }
             }
         }
 
@@ -439,6 +450,7 @@ fun TodayScreen(
                     coachReview = todayRecord.coachReview,
                     isCoaching = isCoaching,
                     coachError = coachError,
+                    coachAttemptLogs = coachAttemptLogs,
                     onRunCoach = onRunViralCoach,
                     onApplyHook = onApplyAlternativeHook
                 )
@@ -529,6 +541,7 @@ private fun ViralCoachCard(
     coachReview: ViralCoachReview?,
     isCoaching: Boolean,
     coachError: String?,
+    coachAttemptLogs: List<ModelAttemptLog> = emptyList(),
     onRunCoach: () -> Unit,
     onApplyHook: (String) -> Unit
 ) {
@@ -587,6 +600,14 @@ private fun ViralCoachCard(
 
         if (!coachError.isNullOrBlank()) {
             ErrorBanner(message = coachError, onRetry = onRunCoach, testTag = "retry_coach_button")
+            if (coachAttemptLogs.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                ModelAttemptLogsExpander(
+                    attemptLogs = coachAttemptLogs,
+                    defaultExpanded = false,
+                    testTagPrefix = "coach_attempts"
+                )
+            }
             Spacer(modifier = Modifier.height(10.dp))
         }
 
