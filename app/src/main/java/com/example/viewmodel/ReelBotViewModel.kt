@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiShayariService
+import com.example.ai.ResolvedModelSelection
 import com.example.data.ReelBotStorage
 import com.example.media.ReelVideoRenderer
 import com.example.media.VoiceService
@@ -228,7 +229,8 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
                     istDate = date,
                     mood = mood,
                     previousHistory = storage.history.value.filter { it.istDate != date },
-                    customGeminiKey = settings.value.geminiApiKey
+                    settings = settings.value,
+                    onModelResolved = ::persistResolvedGeminiModel
                 )
                 val segments = voiceService.buildInitialSegments(script)
                 val record = DailyReelRecord(
@@ -258,7 +260,8 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val review = geminiService.evaluateViralCoach(
                     script = rec.script,
-                    customGeminiKey = settings.value.geminiApiKey
+                    settings = settings.value,
+                    onModelResolved = ::persistResolvedGeminiModel
                 )
                 storage.upsertDailyRecord(rec.copy(coachReview = review))
                 emitToast("Viral Coach scored your hook ${review.score}/10")
@@ -700,8 +703,33 @@ class ReelBotViewModel(application: Application) : AndroidViewModel(application)
         emitToast("Today's reel lock reset.")
     }
 
+    private fun persistResolvedGeminiModel(resolved: ResolvedModelSelection) {
+        storage.updateSettings {
+            it.copy(
+                activeGeminiModel = resolved.workingModel,
+                geminiCandidateModels = resolved.candidateList,
+                geminiModelLastCheckedMs = resolved.fetchedAtMs,
+                geminiKeyFingerprint = resolved.keyFingerprint
+            )
+        }
+    }
+
     fun testGeminiConnection() = runTest(_geminiTest) {
-        geminiService.testConnection(settings.value.geminiApiKey)
+        geminiService.testConnection(
+            settings = settings.value,
+            forceRedetect = false,
+            onModelResolved = ::persistResolvedGeminiModel
+        )
+    }
+
+    fun redetectGeminiModel() = runTest(_geminiTest) {
+        val msg = geminiService.testConnection(
+            settings = settings.value,
+            forceRedetect = true,
+            onModelResolved = ::persistResolvedGeminiModel
+        )
+        emitToast(msg)
+        msg
     }
 
     fun testElevenLabsConnection() = runTest(_elevenLabsTest) {

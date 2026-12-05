@@ -4,22 +4,14 @@ import android.util.Log
 import com.example.model.DailyReelRecord
 import com.example.model.ReelScript
 import com.example.model.ShayariMood
+import com.example.model.UserSettings
 import com.example.model.ViralCoachReview
 import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
@@ -32,22 +24,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "GeminiShayariService"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
+private const val FIREBASE_TIMEOUT_MS = 35_000L
 
 class GeminiShayariService(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -104,100 +81,24 @@ class GeminiShayariService(
         )
     )
 
-    private fun scriptGenerationConfig(level: ThinkingLevel) = generationConfig {
+    private fun scriptGenerationConfig() = generationConfig {
         responseMimeType = "application/json"
         responseSchema = scriptSchema
         maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
     }
 
-    private fun coachGenerationConfig(level: ThinkingLevel) = generationConfig {
+    private fun coachGenerationConfig() = generationConfig {
         responseMimeType = "application/json"
         responseSchema = coachSchema
         maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
-    }
-
-    private val primaryScriptModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = scriptGenerationConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackScriptModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = scriptGenerationConfig(ThinkingLevel.MINIMAL)
-        )
-    }
-
-    private val primaryCoachModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-4-hydrogen",
-            generationConfig = coachGenerationConfig(ThinkingLevel.LOW)
-        )
-    }
-
-    private val fallbackCoachModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = coachGenerationConfig(ThinkingLevel.MINIMAL)
-        )
-    }
-
-    private val primaryPingModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
-                }
-            }
-        )
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
-        }
-        return false
-    }
-
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T
-    ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; failing over to fallback", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient error; failing over to fallback", e)
-        }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
     suspend fun generateDailyScript(
         istDate: String,
         mood: ShayariMood,
         previousHistory: List<DailyReelRecord>,
-        customGeminiKey: String
+        settings: UserSettings,
+        onModelResolved: (ResolvedModelSelection) -> Unit
     ): ReelScript {
         val recentBlock = previousHistory.take(15).joinToString("\n") { rec ->
             "- [${rec.istDate} | ${rec.script.mood.title}] Hook: ${rec.script.hook.replace("\n", " / ")}"
@@ -232,14 +133,27 @@ class GeminiShayariService(
             }
         }
 
-        val jsonString = if (customGeminiKey.isNotBlank()) {
-            callDirectGeminiRest(
-                apiKey = customGeminiKey,
-                prompt = prompt,
-                schemaJson = scriptRestSchemaJson()
-            )
+        val rawText = if (settings.geminiApiKey.isNotBlank()) {
+            executeDirectWithAutoModel(
+                settings = settings,
+                forceRedetect = false,
+                onModelResolved = onModelResolved
+            ) { modelName ->
+                callDirectGenerateContent(
+                    apiKey = settings.geminiApiKey,
+                    modelName = modelName,
+                    prompt = prompt,
+                    schemaJson = scriptRestSchemaJson(),
+                    temperature = 0.92
+                )
+            }.first
         } else {
-            runWithFallback(primaryScriptModel, fallbackScriptModel) { model ->
+            val firebaseModelName = settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
+            val model = Firebase.ai.generativeModel(
+                modelName = firebaseModelName,
+                generationConfig = scriptGenerationConfig()
+            )
+            withTimeout(FIREBASE_TIMEOUT_MS) {
                 val sb = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     sb.append(chunk.text.orEmpty())
@@ -248,6 +162,7 @@ class GeminiShayariService(
             }
         }
 
+        val jsonString = extractJsonPayload(rawText)
         if (jsonString.isBlank()) {
             throw IllegalStateException("Gemini returned an empty response.")
         }
@@ -320,7 +235,8 @@ class GeminiShayariService(
 
     suspend fun evaluateViralCoach(
         script: ReelScript,
-        customGeminiKey: String
+        settings: UserSettings,
+        onModelResolved: (ResolvedModelSelection) -> Unit
     ): ViralCoachReview {
         val prompt = buildString {
             appendLine("You are an Instagram Reels retention strategist for raw Hinglish spoken-word shayari.")
@@ -339,14 +255,27 @@ class GeminiShayariService(
             appendLine("- alternativeHooks: 3 stronger TWO-LINE personal Hinglish opening couplets (12-25 words each, with '...' pauses and everyday words like yaar, bas, ab, kaash)")
         }
 
-        val jsonString = if (customGeminiKey.isNotBlank()) {
-            callDirectGeminiRest(
-                apiKey = customGeminiKey,
-                prompt = prompt,
-                schemaJson = coachRestSchemaJson()
-            )
+        val rawText = if (settings.geminiApiKey.isNotBlank()) {
+            executeDirectWithAutoModel(
+                settings = settings,
+                forceRedetect = false,
+                onModelResolved = onModelResolved
+            ) { modelName ->
+                callDirectGenerateContent(
+                    apiKey = settings.geminiApiKey,
+                    modelName = modelName,
+                    prompt = prompt,
+                    schemaJson = coachRestSchemaJson(),
+                    temperature = 0.85
+                )
+            }.first
         } else {
-            runWithFallback(primaryCoachModel, fallbackCoachModel) { model ->
+            val firebaseModelName = settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
+            val model = Firebase.ai.generativeModel(
+                modelName = firebaseModelName,
+                generationConfig = coachGenerationConfig()
+            )
+            withTimeout(FIREBASE_TIMEOUT_MS) {
                 val sb = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     sb.append(chunk.text.orEmpty())
@@ -355,6 +284,7 @@ class GeminiShayariService(
             }
         }
 
+        val jsonString = extractJsonPayload(rawText)
         if (jsonString.isBlank()) {
             throw IllegalStateException("Viral Coach returned an empty response.")
         }
@@ -386,71 +316,195 @@ class GeminiShayariService(
         )
     }
 
-    suspend fun testConnection(customGeminiKey: String): String {
-        return if (customGeminiKey.isNotBlank()) {
-            val bodyJson = JSONObject().apply {
-                put("contents", JSONArray().put(
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK")))
-                ))
+    suspend fun testConnection(
+        settings: UserSettings,
+        forceRedetect: Boolean = false,
+        onModelResolved: (ResolvedModelSelection) -> Unit
+    ): String {
+        return if (settings.geminiApiKey.isNotBlank()) {
+            val (_, winningModel) = executeDirectWithAutoModel(
+                settings = settings,
+                forceRedetect = forceRedetect,
+                onModelResolved = onModelResolved
+            ) { modelName ->
+                callDirectGenerateContent(
+                    apiKey = settings.geminiApiKey,
+                    modelName = modelName,
+                    prompt = "Reply with OK",
+                    schemaJson = null,
+                    temperature = 0.0
+                )
             }
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$customGeminiKey"
-            withContext(Dispatchers.IO) {
-                val req = Request.Builder()
-                    .url(url)
-                    .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        val msg = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrNull()
-                        throw IllegalStateException("HTTP ${resp.code}: ${msg ?: raw.take(160)}")
-                    }
-                    "Connected via your Gemini API key (gemini-2.5-flash)"
-                }
+            if (forceRedetect) {
+                "Re-detected & verified working model: $winningModel"
+            } else {
+                "Connected via your Gemini API key ($winningModel)"
             }
         } else {
-            val reply = withTimeout(PRIMARY_TIMEOUT_MS) {
-                primaryPingModel.generateContent("Reply with OK").text.orEmpty()
+            val firebaseModelName = settings.activeGeminiModel.ifBlank { GEMINI_FALLBACK_MODEL }
+            val pingModel = Firebase.ai.generativeModel(modelName = firebaseModelName)
+            val reply = withTimeout(FIREBASE_TIMEOUT_MS) {
+                pingModel.generateContent("Reply with OK").text.orEmpty()
             }
             if (reply.isBlank()) throw IllegalStateException("Firebase AI Logic returned empty text.")
-            "Connected via Firebase AI Logic (App Check active)"
+            onModelResolved(
+                ResolvedModelSelection(
+                    workingModel = firebaseModelName,
+                    candidateList = listOf(firebaseModelName),
+                    fetchedAtMs = System.currentTimeMillis(),
+                    keyFingerprint = ""
+                )
+            )
+            "Connected via Firebase AI Logic ($firebaseModelName)"
         }
     }
 
-    private suspend fun callDirectGeminiRest(
+    private suspend fun <T> executeDirectWithAutoModel(
+        settings: UserSettings,
+        forceRedetect: Boolean,
+        onModelResolved: (ResolvedModelSelection) -> Unit,
+        requestBlock: (modelName: String) -> T
+    ): Pair<T, String> = withContext(Dispatchers.IO) {
+        val apiKey = settings.geminiApiKey.trim()
+        val keyFp = GeminiModelSelector.fingerprintKey(apiKey)
+        val now = System.currentTimeMillis()
+        val isCacheFresh = !forceRedetect &&
+            settings.activeGeminiModel.isNotBlank() &&
+            settings.geminiCandidateModels.isNotEmpty() &&
+            settings.geminiKeyFingerprint == keyFp &&
+            settings.geminiModelLastCheckedMs > 0L &&
+            (now - settings.geminiModelLastCheckedMs) < MODEL_CACHE_TTL_MS
+
+        var failedSavedModel: String? = null
+        var lastError: Throwable? = null
+
+        if (isCacheFresh) {
+            val savedModel = settings.activeGeminiModel
+            try {
+                val result = requestBlock(savedModel)
+                return@withContext result to savedModel
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Cached Gemini model '$savedModel' failed; re-detecting models from /v1beta/models", e)
+                failedSavedModel = savedModel
+                lastError = e
+            }
+        }
+
+        // First use, > 24 hours elapsed, Re-detect requested, or previous model call failed:
+        // Query GET https://generativelanguage.googleapis.com/v1beta/models (following nextPageToken)
+        var fetchedAt = now
+        val candidates = try {
+            val rawModels = GeminiModelSelector.fetchModels(httpClient, apiKey)
+            GeminiModelSelector.buildCandidateList(rawModels)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "GET /v1beta/models failed; trying final fallback $GEMINI_FALLBACK_MODEL", e)
+            lastError = e
+            fetchedAt = 0L
+            listOf(GEMINI_FALLBACK_MODEL)
+        }
+
+        val orderedToTry = if (failedSavedModel != null) {
+            candidates.filterNot { it.equals(failedSavedModel, ignoreCase = true) }
+                .ifEmpty { listOf(GEMINI_FALLBACK_MODEL) }
+        } else {
+            candidates
+        }
+
+        for (candidate in orderedToTry) {
+            try {
+                val result = requestBlock(candidate)
+                onModelResolved(
+                    ResolvedModelSelection(
+                        workingModel = candidate,
+                        candidateList = candidates,
+                        fetchedAtMs = if (fetchedAt > 0L) fetchedAt else System.currentTimeMillis(),
+                        keyFingerprint = keyFp
+                    )
+                )
+                return@withContext result to candidate
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "Candidate model '$candidate' failed: ${e.message}")
+                if (!GeminiModelSelector.shouldMoveToNextCandidate(e)) {
+                    break
+                }
+            }
+        }
+
+        val lastApiMessage = when (val err = lastError) {
+            is GeminiApiHttpException -> "${err.statusCode} - ${err.apiMessage}"
+            else -> err?.localizedMessage ?: "No Gemini candidates succeeded."
+        }
+        throw IllegalStateException("All Gemini models failed. Last API error: $lastApiMessage", lastError)
+    }
+
+    private fun callDirectGenerateContent(
         apiKey: String,
+        modelName: String,
         prompt: String,
-        schemaJson: JSONObject
-    ): String = withContext(Dispatchers.IO) {
+        schemaJson: JSONObject?,
+        temperature: Double
+    ): String {
         val payload = JSONObject().apply {
             put("contents", JSONArray().put(
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             ))
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("responseSchema", schemaJson)
-                put("temperature", 0.92)
-            })
+            if (schemaJson != null) {
+                put("generationConfig", JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    put("responseSchema", schemaJson)
+                    put("temperature", temperature)
+                })
+            }
         }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+        val cleanModel = GeminiModelSelector.normalizeModelName(modelName)
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
         val req = Request.Builder()
             .url(url)
+            .addHeader("x-goog-api-key", apiKey.trim())
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
+
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                val errMsg = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrNull()
-                throw IllegalStateException("Gemini API HTTP ${resp.code}: ${errMsg ?: raw.take(200)}")
+                val apiMsg = GeminiModelSelector.extractErrorMessage(raw)
+                throw GeminiApiHttpException(resp.code, apiMsg)
             }
             val root = JSONObject(raw)
-            val candidates = root.optJSONArray("candidates") ?: throw IllegalStateException("No candidates in Gemini response")
-            candidates.getJSONObject(0)
+            val candidates = root.optJSONArray("candidates")
+                ?: throw IllegalStateException("No candidates in Gemini response")
+            if (candidates.length() == 0) {
+                throw IllegalStateException("Empty candidates array in Gemini response")
+            }
+            val text = candidates.getJSONObject(0)
                 .getJSONObject("content")
                 .getJSONArray("parts")
                 .getJSONObject(0)
                 .getString("text")
+            if (text.isBlank()) {
+                throw IllegalStateException("Gemini returned empty response.")
+            }
+            return text
         }
+    }
+
+    private fun extractJsonPayload(rawText: String): String {
+        val trimmed = rawText.trim()
+        if (trimmed.startsWith("```")) {
+            return trimmed
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+        }
+        return trimmed
     }
 
     private fun coupletRestSchemaJson(): JSONObject = JSONObject().apply {

@@ -137,6 +137,10 @@ data class DailyReelRecord(
 
 data class UserSettings(
     val geminiApiKey: String = "",
+    val activeGeminiModel: String = "",
+    val geminiModelLastCheckedMs: Long = 0L,
+    val geminiCandidateModels: List<String> = emptyList(),
+    val geminiKeyFingerprint: String = "",
     val elevenLabsApiKey: String = "",
     val elevenLabsVoiceId: String = "",
     val cloudinaryCloudName: String = "",

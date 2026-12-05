@@ -30,7 +30,16 @@ class ReelBotStorage(context: Context) {
     val scheduledJob: StateFlow<ScheduledJobState> = _scheduledJob.asStateFlow()
 
     fun updateSettings(transform: (UserSettings) -> UserSettings) {
-        val updated = transform(_settings.value)
+        val previous = _settings.value
+        var updated = transform(previous)
+        if (updated.geminiApiKey.trim() != previous.geminiApiKey.trim()) {
+            updated = updated.copy(
+                activeGeminiModel = "",
+                geminiModelLastCheckedMs = 0L,
+                geminiCandidateModels = emptyList(),
+                geminiKeyFingerprint = ""
+            )
+        }
         _settings.value = updated
         saveSettings(updated)
     }
@@ -70,24 +79,40 @@ class ReelBotStorage(context: Context) {
         return ShayariMood.nextAfter(lastPrevious)
     }
 
-    private fun loadSettings(): UserSettings = UserSettings(
-        geminiApiKey = prefs.getString("gemini_api_key", "") ?: "",
-        elevenLabsApiKey = prefs.getString("elevenlabs_api_key", "") ?: "",
-        elevenLabsVoiceId = prefs.getString("elevenlabs_voice_id", "") ?: "",
-        cloudinaryCloudName = prefs.getString("cloudinary_cloud_name", "") ?: "",
-        cloudinaryUploadPreset = prefs.getString("cloudinary_upload_preset", "") ?: "",
-        igUserId = prefs.getString("ig_user_id", "") ?: "",
-        igAccessToken = prefs.getString("ig_access_token", "") ?: "",
-        cloudflareWorkerUrl = prefs.getString("cf_worker_url", "") ?: "",
-        cloudflareWorkerSecret = prefs.getString("cf_worker_secret", "") ?: "",
-        voiceMode = VoiceMode.fromName(prefs.getString("voice_mode", VoiceMode.GEMINI_TTS.name)),
-        scheduleTimeIst = prefs.getString("schedule_time_ist", "20:30") ?: "20:30",
-        strictDailyLock = prefs.getBoolean("strict_daily_lock", true)
-    )
+    private fun loadSettings(): UserSettings {
+        val rawCandidates = prefs.getString("gemini_candidate_models_json", null)
+        val candidates = runCatching {
+            if (rawCandidates.isNullOrBlank()) emptyList()
+            else jsonArrayToList(JSONArray(rawCandidates))
+        }.getOrDefault(emptyList())
+
+        return UserSettings(
+            geminiApiKey = prefs.getString("gemini_api_key", "") ?: "",
+            activeGeminiModel = prefs.getString("active_gemini_model", "") ?: "",
+            geminiModelLastCheckedMs = prefs.getLong("gemini_model_last_checked_ms", 0L),
+            geminiCandidateModels = candidates,
+            geminiKeyFingerprint = prefs.getString("gemini_key_fingerprint", "") ?: "",
+            elevenLabsApiKey = prefs.getString("elevenlabs_api_key", "") ?: "",
+            elevenLabsVoiceId = prefs.getString("elevenlabs_voice_id", "") ?: "",
+            cloudinaryCloudName = prefs.getString("cloudinary_cloud_name", "") ?: "",
+            cloudinaryUploadPreset = prefs.getString("cloudinary_upload_preset", "") ?: "",
+            igUserId = prefs.getString("ig_user_id", "") ?: "",
+            igAccessToken = prefs.getString("ig_access_token", "") ?: "",
+            cloudflareWorkerUrl = prefs.getString("cf_worker_url", "") ?: "",
+            cloudflareWorkerSecret = prefs.getString("cf_worker_secret", "") ?: "",
+            voiceMode = VoiceMode.fromName(prefs.getString("voice_mode", VoiceMode.GEMINI_TTS.name)),
+            scheduleTimeIst = prefs.getString("schedule_time_ist", "20:30") ?: "20:30",
+            strictDailyLock = prefs.getBoolean("strict_daily_lock", true)
+        )
+    }
 
     private fun saveSettings(s: UserSettings) {
         prefs.edit()
             .putString("gemini_api_key", s.geminiApiKey.trim())
+            .putString("active_gemini_model", s.activeGeminiModel.trim())
+            .putLong("gemini_model_last_checked_ms", s.geminiModelLastCheckedMs)
+            .putString("gemini_candidate_models_json", JSONArray(s.geminiCandidateModels).toString())
+            .putString("gemini_key_fingerprint", s.geminiKeyFingerprint)
             .putString("elevenlabs_api_key", s.elevenLabsApiKey.trim())
             .putString("elevenlabs_voice_id", s.elevenLabsVoiceId.trim())
             .putString("cloudinary_cloud_name", s.cloudinaryCloudName.trim())

@@ -342,6 +342,7 @@ private fun ReelBotApp(
                         onUpdateSettings = { viewModel.updateSettings(it) },
                         onSetVoiceMode = { viewModel.setVoiceMode(it) },
                         onTestGemini = { viewModel.testGeminiConnection() },
+                        onRedetectGemini = { viewModel.redetectGeminiModel() },
                         onTestElevenLabs = { viewModel.testElevenLabsConnection() },
                         onTestCloudinary = { viewModel.testCloudinaryConnection() },
                         onTestInstagram = { viewModel.testInstagramConnection() },

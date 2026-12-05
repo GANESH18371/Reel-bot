@@ -13,6 +13,8 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.util.Log
+import com.example.ai.GEMINI_FALLBACK_MODEL
+import com.example.ai.GeminiModelSelector
 import com.example.model.ReelScript
 import com.example.model.UserSettings
 import com.example.model.VoiceMode
@@ -262,11 +264,26 @@ class VoiceService(
         }
     }
 
+    private var cachedTtsCandidates: List<String> = emptyList()
+    private var cachedTtsKeyFingerprint: String = ""
+
     private suspend fun synthesizeGeminiRestTts(
         text: String,
         apiKey: String,
         outWav: File
     ): Long = withContext(Dispatchers.IO) {
+        val fp = GeminiModelSelector.fingerprintKey(apiKey)
+        val candidates = if (cachedTtsCandidates.isNotEmpty() && cachedTtsKeyFingerprint == fp) {
+            cachedTtsCandidates
+        } else {
+            val discovered = runCatching {
+                GeminiModelSelector.buildTtsCandidateList(GeminiModelSelector.fetchModels(httpClient, apiKey))
+            }.getOrElse { listOf(GEMINI_FALLBACK_MODEL) }
+            cachedTtsCandidates = discovered
+            cachedTtsKeyFingerprint = fp
+            discovered
+        }
+
         val payload = JSONObject().apply {
             put("contents", JSONArray().put(
                 JSONObject().put("parts", JSONArray().put(
@@ -284,32 +301,43 @@ class VoiceService(
                 })
             })
         }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody("application/json".toMediaType()))
-            .build()
 
-        httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("Gemini TTS HTTP ${resp.code}: ${raw.take(180)}")
+        var lastError: Exception? = null
+        for (modelId in candidates) {
+            try {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("x-goog-api-key", apiKey.trim())
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                return@withContext httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("Gemini TTS HTTP ${resp.code}: ${GeminiModelSelector.extractErrorMessage(raw)}")
+                    }
+                    val root = JSONObject(raw)
+                    val part = root.getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                        .getJSONObject(0)
+                    val inlineData = part.getJSONObject("inlineData")
+                    val b64 = inlineData.getString("data")
+                    val pcmBytes = Base64.decode(b64, Base64.DEFAULT)
+                    val srcSamples = ShortArray(pcmBytes.size / 2)
+                    ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(srcSamples)
+                    val resampled = resampleMono(srcSamples, 24000, ProceduralPianoEngine.SAMPLE_RATE)
+                    ProceduralPianoEngine.writeWavFile(resampled, outWav)
+                    (resampled.size * 1000L) / ProceduralPianoEngine.SAMPLE_RATE
+                }
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "Gemini TTS candidate $modelId failed: ${e.message}")
             }
-            val root = JSONObject(raw)
-            val part = root.getJSONArray("candidates")
-                .getJSONObject(0)
-                .getJSONObject("content")
-                .getJSONArray("parts")
-                .getJSONObject(0)
-            val inlineData = part.getJSONObject("inlineData")
-            val b64 = inlineData.getString("data")
-            val pcmBytes = Base64.decode(b64, Base64.DEFAULT)
-            val srcSamples = ShortArray(pcmBytes.size / 2)
-            ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(srcSamples)
-            val resampled = resampleMono(srcSamples, 24000, ProceduralPianoEngine.SAMPLE_RATE)
-            ProceduralPianoEngine.writeWavFile(resampled, outWav)
-            (resampled.size * 1000L) / ProceduralPianoEngine.SAMPLE_RATE
         }
+        throw lastError ?: IllegalStateException("Gemini TTS failed across all candidate models.")
     }
 
     private suspend fun synthesizeAndroidTts(text: String, outWav: File): Long {

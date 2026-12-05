@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -41,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +83,7 @@ fun SettingsScreen(
     onUpdateSettings: ((UserSettings) -> UserSettings) -> Unit,
     onSetVoiceMode: (VoiceMode) -> Unit,
     onTestGemini: () -> Unit,
+    onRedetectGemini: () -> Unit,
     onTestElevenLabs: () -> Unit,
     onTestCloudinary: () -> Unit,
     onTestInstagram: () -> Unit,
@@ -232,7 +235,7 @@ fun SettingsScreen(
         item {
             ServiceKeysCard(
                 title = "Gemini AI (Script & Viral Coach)",
-                subtitle = "Leave blank to use built-in Firebase AI Logic, or paste your own Gemini API key.",
+                subtitle = "Auto-selects the best Flash model (refreshes every 24h or on failure). Leave blank for Firebase AI Logic.",
                 testResult = geminiTest,
                 onTest = onTestGemini,
                 testTag = "test_gemini_button"
@@ -243,6 +246,55 @@ fun SettingsScreen(
                     label = "Gemini API Key (Optional Override)",
                     testTag = "input_gemini_key"
                 )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(VelvetSurfaceElevated)
+                        .border(1.dp, HairlineBorder, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        val activeModelText = settings.activeGeminiModel.ifBlank {
+                            if (settings.geminiApiKey.isBlank()) "gemini-flash-latest (Firebase AI)" else "Auto-detect on first use"
+                        }
+                        Text(
+                            text = "Active model: $activeModelText",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            modifier = Modifier.testTag("gemini_active_model_text")
+                        )
+                        Text(
+                            text = "Automatic selection (24h cache)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onRedetectGemini,
+                        enabled = !geminiTest.isTesting,
+                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.5f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("redetect_gemini_model_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Re-detect Gemini model",
+                            tint = AmberGold,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Re-detect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberGold
+                        )
+                    }
+                }
             }
         }
 
@@ -496,13 +548,25 @@ private fun ServiceKeysCard(
                     .background(color.copy(alpha = 0.12f))
                     .border(1.dp, color.copy(alpha = 0.38f), RoundedCornerShape(10.dp))
                     .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = testResult.message,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = color
+                    color = color,
+                    modifier = Modifier.weight(1f)
                 )
+                if (testResult.success == false) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onTest,
+                        enabled = !testResult.isTesting,
+                        modifier = Modifier.testTag("${testTag}_retry")
+                    ) {
+                        Text("Retry", color = color)
+                    }
+                }
             }
         }
     }
