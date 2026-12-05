@@ -1,0 +1,6 @@
+{
+  "name": "ReelBot",
+  "description": "Cinematic Hinglish sad-shayari Instagram Reel and Story studio with AI scriptwriting, voiceover, ambient piano synthesis, MP4 rendering, and scheduling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
