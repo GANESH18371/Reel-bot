@@ -39,8 +39,13 @@ jobs:
           fi
 
       - name: Build Debug APK
+        working-directory: .
         run: |
-          chmod +x gradlew
+          if [ ! -f "./gradlew" ]; then
+            echo "Error: ./gradlew not found in repository root." >&2
+            exit 1
+          fi
+          chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK Artifact

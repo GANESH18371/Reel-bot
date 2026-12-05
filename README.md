@@ -20,6 +20,7 @@ ReelBot is a native Android application (Kotlin + Jetpack Compose + `MediaCodec`
      ```bash
      git init
      git add .
+     git update-index --chmod=+x gradlew
      git commit -m "Initial ReelBot Android project"
      git branch -M main
      git remote add origin https://github.com/<your-username>/reelbot-android.git
